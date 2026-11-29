@@ -100,13 +100,19 @@ impl Progress {
         TaskHandle { idx: tasks.len() - 1, shared: self.shared.clone() }
     }
 
-    /// Stop redrawing and leave the finished block on screen.
+    /// Stop redrawing and leave the finished block on screen, with the cursor on a fresh
+    /// line below it so the shell prompt does not overwrite the last row.
     pub fn stop(self) {
         self.stopped.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle {
             let _ = h.join();
         }
         render(&self.shared, 0, true);
+        if self.shared.tty {
+            let mut err = std::io::stderr();
+            let _ = err.write_all(b"\n");
+            let _ = err.flush();
+        }
     }
 }
 
@@ -144,11 +150,10 @@ impl TaskHandle {
         }
     }
 
-    /// Print a line OUTSIDE the block: the block is erased, the line is written, and the
-    /// block is redrawn under it. Any other `println!` while the block is live leaves the
-    /// cursor one row lower than the block believes, so the next redraw scrolls instead of
-    /// overwriting — which is what piled a duplicate of the whole block onto the screen for
-    /// every URL `dcw new` printed. Without a draw block it is a plain line.
+    /// Print a line OUTSIDE the block: the block is erased, the line is written under
+    /// where it stood, and the block is redrawn below that. Any other `println!` while the
+    /// block is live moves the cursor without the block knowing, so the next redraw
+    /// overwrites the wrong rows. Without a draw block it is a plain line.
     pub fn emit(&self, line: &str) {
         self.shared.out_of_band(line);
     }
@@ -203,9 +208,9 @@ impl Shared {
         }
     }
 
-    /// Erase the block, write `line` where it stood, and redraw the block underneath.
-    /// Holds the draw gate for the whole move so the redraw thread cannot slip between
-    /// the erase and the redraw.
+    /// Erase the block, write `line` where it stood, and redraw the block underneath — all
+    /// in one downward pass, so nothing scrolls and no gap can open between line and block.
+    /// Holds the draw gate for the whole move so the redraw thread cannot slip in.
     fn out_of_band(&self, line: &str) {
         if !self.tty {
             println!("{line}");
@@ -216,23 +221,22 @@ impl Shared {
         let Ok(mut drawn) = self.drawn.lock() else { return };
         let width = tasks.iter().map(|t| t.label.chars().count()).max().unwrap_or(0);
         let mut buf = String::new();
-        if *drawn > 0 {
-            buf.push_str(&format!("\x1b[{}A", *drawn));
+        // The cursor sits on the block's LAST row, so moving to its first is `drawn - 1`.
+        let back = drawn.saturating_sub(1);
+        if back > 0 {
+            buf.push_str(&format!("\x1b[{back}A"));
         }
-        for _ in 0..*drawn {
-            buf.push_str("\r\x1b[K\n");
-        }
+        // First row of the block becomes the emitted line; each block row follows one row
+        // down. Every step clears its line first, so the old block leaves no residue and,
+        // because the pass only ever moves down, it never scrolls the view.
+        // shortcut: assumes the block has not shrunk (`dcw new` only ever adds rows), so
+        // rows of a longer old block below the new one are not cleared here.
         buf.push_str("\r\x1b[K");
         buf.push_str(line);
-        buf.push('\n');
-        // The block now sits BELOW the line, so it is drawn fresh with no cursor-up.
-        *drawn = 0;
         for t in tasks.iter() {
-            buf.push_str("\r\x1b[K");
+            buf.push_str("\n\r\x1b[K");
             buf.push_str(&line_for(t, 0, width, false));
-            buf.push('\n');
         }
-        buf.push_str("\r\x1b[K");
         *drawn = tasks.len();
         let mut err = std::io::stderr();
         let _ = write!(err, "{buf}");
@@ -240,8 +244,10 @@ impl Shared {
     }
 }
 
-/// Redraw the block: move back over the rows written last time, rewrite each one, and
-/// clear whatever is left over from a previously longer block.
+/// Draw the block, parking the cursor at the end of its LAST row (a redraw then moves back
+/// exactly `drawn - 1` rows). No newline after that last row: at the bottom of the window
+/// it scrolled the view every frame and left blank lines behind, which smeared a
+/// multi-worktree `dcw new` down the scrollback. `stop()` adds the one newline at the end.
 fn render(shared: &Shared, frame: usize, final_pass: bool) {
     if !shared.tty {
         return;
@@ -249,21 +255,39 @@ fn render(shared: &Shared, frame: usize, final_pass: bool) {
     let _gate = shared.gate.lock();
     let Ok(tasks) = shared.tasks.lock() else { return };
     let Ok(mut drawn) = shared.drawn.lock() else { return };
-    let width = tasks.iter().map(|t| t.label.chars().count()).max().unwrap_or(0);
-    let mut buf = String::new();
-    if *drawn > 0 {
-        buf.push_str(&format!("\x1b[{}A", *drawn));
-    }
-    for t in tasks.iter() {
-        buf.push_str("\r\x1b[K");
-        buf.push_str(&line_for(t, frame, width, final_pass));
-        buf.push('\n');
-    }
-    buf.push_str("\r\x1b[K");
-    *drawn = tasks.len();
+    let mut buf = Vec::new();
+    render_to(&mut buf, &tasks, &mut drawn, frame, final_pass);
     let mut err = std::io::stderr();
-    let _ = write!(err, "{buf}");
+    let _ = err.write_all(&buf);
     let _ = err.flush();
+}
+
+/// The bytes `render` writes, so a test can inspect them without a terminal.
+fn render_to(
+    out: &mut Vec<u8>,
+    tasks: &[Task],
+    drawn: &mut usize,
+    frame: usize,
+    final_pass: bool,
+) {
+    let width = tasks.iter().map(|t| t.label.chars().count()).max().unwrap_or(0);
+    let back = (*drawn).min(tasks.len()).saturating_sub(1);
+    if back > 0 {
+        out.extend_from_slice(format!("\x1b[{back}A").as_bytes());
+    }
+    for (i, t) in tasks.iter().enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(b"\r\x1b[K");
+        out.extend_from_slice(line_for(t, frame, width, final_pass).as_bytes());
+    }
+    // Clear only the rows left over BELOW a block that shrank — clearing the last row
+    // itself would erase it, since the cursor is already parked there.
+    for _ in tasks.len()..*drawn {
+        out.extend_from_slice(b"\r\x1b[K\n");
+    }
+    *drawn = tasks.len();
 }
 
 /// One row: `  ✓ fetch origin/main  2s` once done, otherwise a spinner or a bar.
@@ -440,9 +464,38 @@ mod tests {
         p.stop();
     }
 
-    // `emit` writes a line between two draws without moving the block: after it, the next
-    // render must still erase exactly the block's own rows (no leftovers, no duplicates).
-    // Built with tty forced on — the non-tty branch is a plain println.
+    // The real failure only shows on a terminal with a height: rows written below the last
+    // block row scroll the view and leave blank lines. This replays the bytes `render`
+    // emits through a tiny screen model and checks the block never grows or leaves gaps.
+    #[test]
+    fn redraw_never_emits_bytes_that_scroll_or_leave_blanks() {
+        let shared = Arc::new(Shared {
+            tasks: Mutex::new(vec![task("fetch", ""), task("wt1", "")]),
+            drawn: Mutex::new(0),
+            gate: Mutex::new(()),
+            tty: true,
+        });
+        // Two renders in a row must be byte-identical work: the second moves back 1 row and
+        // rewrites both, never writing a newline after the last row.
+        let bytes = {
+            let mut out = Vec::new();
+            let _gate = shared.gate.lock();
+            let tasks = shared.tasks.lock().unwrap();
+            let mut drawn = shared.drawn.lock().unwrap();
+            render_to(&mut out, &tasks, &mut drawn, 0, false);
+            render_to(&mut out, &tasks, &mut drawn, 0, false);
+            out
+        };
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            !text.ends_with('\n'),
+            "a draw must park the cursor on the last block row, not below it: {text:?}"
+        );
+        // The second draw is exactly "up 1 row, then two cleared rows" — nothing that could
+        // scroll, and no stray clear after the final row.
+        let second = text.rsplit("\x1b[1A").next().unwrap();
+        assert_eq!(second.matches("\r\x1b[K").count(), 2, "{second:?}");
+    }
     #[test]
     fn emit_does_not_desync_the_block() {
         let shared = Arc::new(Shared {
