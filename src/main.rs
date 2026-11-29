@@ -33,9 +33,9 @@ enum Commands {
         /// worktree name (its directory); a branch name resolves to its worktree
         worktree: Option<String>,
     },
-    /// Stop server + worker for a worktree (keeps worktree/branch)
+    /// Stop server + worker for a worktree (keeps worktree/branch), or all of them with `all`
     Stop {
-        /// worktree name (its directory); a branch name resolves to its worktree
+        /// worktree name (its directory); a branch name resolves to its worktree; `all` stops every running target
         worktree: Option<String>,
     },
     /// Stop then start a worktree's server + worker (keeps worktree, DB, and port)

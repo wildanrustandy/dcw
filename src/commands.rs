@@ -724,6 +724,11 @@ fn bring_up(cfg: &Config, t: &Target, port: u16, base: bool, quiet: bool) -> i32
 
 /// ── stop ─────────────────────────────────────────────────────────
 pub fn stop(cfg: &Config, name: Option<String>) -> i32 {
+    // "all" is intercepted before ensure_dirs/find_target so it wins even if a
+    // worktree is literally named `all`; the bulk form is the more useful meaning.
+    if name.as_deref() == Some("all") {
+        return stop_all(cfg);
+    }
     ensure_dirs(cfg);
     let name = match name {
         Some(b) => b,
@@ -745,6 +750,23 @@ pub fn stop(cfg: &Config, name: Option<String>) -> i32 {
     kill_port(cfg, port, 2);
     celery::celery_stop_print(cfg, &target.name, 2);
     println!("✓ stopped {} (port {port}) — worktree/branch left intact", target.name);
+    0
+}
+
+/// Stop every running target, base checkout included — `dcw stop all`. No picker.
+pub fn stop_all(cfg: &Config) -> i32 {
+    ensure_dirs(cfg);
+    let targets = crate::picker::running_targets(cfg);
+    if targets.is_empty() {
+        eprintln!("{}", crate::picker::NO_ACTIVE);
+        return 0;
+    }
+    for (name, port) in &targets {
+        kill_port(cfg, *port, 2);
+        celery::celery_stop_print(cfg, name, 2);
+        println!("✓ stopped {name} (port {port})");
+    }
+    println!("✓ stopped {} target(s)", targets.len());
     0
 }
 

@@ -396,6 +396,27 @@ fn stoppable(r: &WtRow) -> bool {
     r.up()
 }
 
+/// The running targets among `rows` as (name, port) pairs — the same selection the
+/// stop menu makes, minus the terminal: consumed by `dcw stop all`. `(repo)` (the
+/// base checkout) is mapped to `cfg.base`, the name `find_target` resolves. Rows
+/// without a parseable port are skipped: there is nothing to kill.
+fn running_from(rows: &[WtRow], base: &str) -> Vec<(String, u16)> {
+    rows.iter()
+        .filter(|r| stoppable(r))
+        .filter_map(|r| {
+            let port = r.port.parse::<u16>().ok()?;
+            let name = if r.name == "(repo)" { base.into() } else { r.name.clone() };
+            Some((name, port))
+        })
+        .collect()
+}
+
+/// Running targets (name, port) for non-menu callers like `dcw stop all`: managed
+/// worktrees plus the base checkout, filtered to what is up.
+pub(crate) fn running_targets(cfg: &Config) -> Vec<(String, u16)> {
+    running_from(&all_rows(cfg, base_running(cfg)), &cfg.base)
+}
+
 /// Said by `dcw stop` when nothing is running. The menu never appears, so this line is
 /// the only answer the user gets — it has to name the state, not just imply it.
 pub const NO_ACTIVE: &str = "no active worktrees — nothing is running";
@@ -604,6 +625,20 @@ mod tests {
         let all_up = [row("a", "5201", true)];
         assert!(menu_rows_for(&all_down, stoppable).is_empty());
         assert!(menu_rows_for(&all_up, startable).is_empty());
+    }
+
+    /// `dcw stop all` takes only what is up, and the `(repo)` row is named by the base
+    /// branch so `find_target` resolves it; a portless row has nothing to kill.
+    #[test]
+    fn running_targets_keeps_only_up_targets_and_renames_repo() {
+        let all = [
+            WtRow { name: "(repo)".into(), branch: String::new(), port: "5200".into(), ..row("x", "0", true) },
+            row("a", "5201", true),
+            row("b", "5202", false),
+            row("c", "-", true),
+        ];
+        let got = running_from(&all, "main");
+        assert_eq!(got, [("main".into(), 5200), ("a".into(), 5201)]);
     }
 
     /// `restart` restarts anything (a down target is just started), so it never filters.
