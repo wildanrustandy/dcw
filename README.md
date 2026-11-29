@@ -28,7 +28,7 @@ dcw init --yes --repo ~/work/hmx --venv ~/work/venv --port-base 5300 --port-max 
 ```
 dcw new <branch...>     buat worktree (clone DB + file privat + namespace Redis), jalankan, lalu cd ke folder hmx-nya
 dcw start [worktree]    jalankan server+worker untuk worktree ATAU repo utama yang SUDAH ADA
-dcw stop [worktree]     stop server+worker (worktree & DB tetap)
+dcw stop [worktree]     stop server+worker (worktree & DB tetap); `dcw stop all` hentikan semua
 dcw restart [worktree]  stop lalu start server+worker (worktree & DB tetap)
 dcw jump                pilih worktree → cd ke folder hmx-nya
 dcw list                daftar worktree + status (up/dead) + URL
@@ -64,6 +64,17 @@ Baris itu sengaja ada: menu yang tidak pernah muncul dan tanpa output apa pun mu
 dibaca sebagai crash atau perintah yang gagal. Pesannya tetap keluar di script, karena
 "tidak ada pekerjaan" tidak perlu TTY untuk diketahui. `dcw restart`/`abort`/`jump` tetap
 menampilkan semua target, dan baris `(repo)` ikut disaring dengan aturan yang sama.
+
+Untuk menghentikan semuanya sekaligus tanpa menu, pakai `dcw stop all` — ia menjalankan
+langkah stop yang sama untuk setiap target yang sedang up, termasuk checkout utama:
+
+```
+$ dcw stop all
+✓ stopped Inventory (port 5200)
+✓ stopped PRD_INV_1 (port 5201)
+✓ stopped PRD_INV_2 (port 5202)
+✓ stopped 3 target(s)
+```
 
 **Beberapa worktree sekaligus.** `dcw new` menerima lebih dari satu nama:
 

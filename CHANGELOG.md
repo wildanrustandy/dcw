@@ -6,6 +6,17 @@ catatan rilis di GitHub dan ditampilkan oleh `dcw update` setelah binary diganti
 
 Rilis pertama yang tersedia untuk umum adalah **0.1.0**; tidak ada tag 0.2.1 dan 0.2.3.
 
+## 0.2.15 — 2026-11-29
+
+### Added
+
+- `dcw stop all` — langsung menghentikan semua target yang sedang berjalan (termasuk
+  checkout utama `(repo)`) tanpa menu, lalu melaporkan jumlahnya: satu baris
+  `✓ stopped <nama> (port N)` per target diikuti `✓ stopped N target(s)`. Bila tidak ada
+  yang berjalan, dcw mencetak pesan `no active worktrees — nothing is running` yang sama
+  seperti `dcw stop` biasa dan keluar `0`. Kata `all` dicek sebelum resolusi nama, jadi
+  walau ada worktree bernama `all`, `dcw stop all` selalu berarti menghentikan semuanya.
+
 ## 0.2.14 — 2026-11-25
 
 ### Changed
