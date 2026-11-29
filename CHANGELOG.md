@@ -6,17 +6,33 @@ catatan rilis di GitHub dan ditampilkan oleh `dcw update` setelah binary diganti
 
 Rilis pertama yang tersedia untuk umum adalah **0.1.0**; tidak ada tag 0.2.1 dan 0.2.3.
 
+## 0.2.17 — 2026-11-29
+
+### Fixed
+
+- Blok progress `dcw new` tidak lagi berlipat di terminal yang tingginya terbatas (mis.
+  Terminal.app macOS). Ada tiga sebab: baris preview URL dicetak selagi blok hidup, `render`
+  menulis newline setelah baris terakhir, dan blok yang **tumbuh** menulis baris baru di
+  dasar layar sehingga layar men-scroll dan hitungan naik-kursor jadi meleset. Sekarang
+  baris di luar blok ditahan (`TaskHandle::emit`) dan dicetak rapi di bawah blok setelah
+  selesai, kursor selalu berhenti di akhir baris terakhir blok, dan saat blok tumbuh
+  naik-kursor dikurangi sebanyak baris baru. Diuji dengan emulator terminal (pyte) pada
+  tinggi 12, 24, dan 30 baris: blok tetap satu, tanpa duplikat maupun baris kosong.
+
 ## 0.2.16 — 2026-11-29
 
 ### Fixed
 
-- Tampilan `dcw new` dengan beberapa worktree tidak lagi menumpuk baris. URL preview tiap
-  worktree dicetak dengan `println!` biasa selagi blok progress masih hidup, sehingga
-  kursor turun satu baris tanpa diketahui bloknya; redraw berikutnya naik dari posisi yang
-  salah dan meninggalkan baris lama di layar, berlipat untuk setiap worktree. Sekarang
-  setiap baris di luar blok ditulis lewat `TaskHandle::emit`: blok dihapus, baris dicetak,
-  blok digambar ulang di bawahnya, jadi kursor selalu sinkron dan hasilnya tetap satu blok
-  rapi (satu baris per worktree).
+- Tampilan `dcw new` dengan beberapa worktree tidak lagi menumpuk baris atau menyisakan
+  baris kosong. Penyebabnya dua: URL preview tiap worktree dicetak dengan `println!` biasa
+  selagi blok progress masih hidup, dan `render` menulis newline setelah baris terakhir
+  blok. Di terminal yang penuh, newline itu men-scroll layar setiap frame sekaligus
+  meninggalkan baris kosong, sehingga blok tampak melebar ke bawah berlipat untuk setiap
+  worktree. Sekarang kursor berhenti di akhir baris terakhir blok (newline hanya antar-baris,
+  dan satu newline ditambahkan saat blok selesai), sementara baris di luar blok ditulis
+  lewat `TaskHandle::emit`: blok dihapus, baris dicetak, blok digambar ulang tepat di
+  bawahnya dalam satu lintasan ke bawah, jadi tidak ada scroll maupun celah. Hasilnya tetap
+  satu blok rapi: satu baris per worktree.
 
 ## 0.2.15 — 2026-11-29
 
