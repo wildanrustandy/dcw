@@ -587,17 +587,18 @@ fn create_one(cfg: &Config, branch: &str, batch: Option<(&TaskHandle, Option<Str
         // One row per worktree: it stays live until that worktree is up.
         Some(_) => {
             phase_row.step(&format!("starting on port {port}"));
-            let code = bring_up(cfg, &target, port, false, true);
+            let code = bring_up(cfg, &target, port, false, Some(phase_row));
             phase_row.finish(if code == 0 { "up" } else { "failed" });
             code
         }
         // Single target: the checklist ends here, and bring_up prints the preview URL.
+        // The block is frozen first, so bring_up's plain lines cannot fight a live block.
         None => {
             phase_row.done();
             if let Some(p) = single {
                 p.stop();
             }
-            let code = bring_up(cfg, &target, port, false, true);
+            let code = bring_up(cfg, &target, port, false, None);
             if code == 0 {
                 // Let the installed `dcw` shell function cd the CALLING shell into the new
                 // worktree. A child process cannot cd its parent, so the path goes through
@@ -655,7 +656,7 @@ pub fn start(cfg: &Config, name: Option<String>) -> i32 {
                 eprintln!("         run 'git -C {} switch {}' to serve {}.", cfg.repo.display(), cfg.base, cfg.base);
             }
         }
-        return bring_up(cfg, &target, cfg.port_base, true, false);
+        return bring_up(cfg, &target, cfg.port_base, true, None);
     }
 
     let port = match port_alloc(cfg, &target.name) {
@@ -665,20 +666,31 @@ pub fn start(cfg: &Config, name: Option<String>) -> i32 {
             return 1;
         }
     };
-    bring_up(cfg, &target, port, false, false)
+    bring_up(cfg, &target, port, false, None)
 }
 
 /// Allocate/announce the port and start server + worker for an existing tree.
 /// Shared by `new` (after creation) and `start`. The target's NAME keys the port,
 /// the log file, the celery pidfile, and the registry entry.
 ///
-/// `quiet` = the caller already showed a progress block and only wants the preview
-/// URL (`dcw new`); routine status rows are dropped, but warnings and failures
-/// (port reserved but not started, worker did not come up) are always printed.
-fn bring_up(cfg: &Config, t: &Target, port: u16, base: bool, quiet: bool) -> i32 {
+/// `row` = the caller is drawing a progress block (`dcw new`), so every line here goes
+/// through `TaskHandle::emit`: a bare `println!` while the block is live desyncs the
+/// cursor and the next redraw leaves a duplicate block behind. `None` = no block; the
+/// full checklist is printed.
+fn bring_up(cfg: &Config, t: &Target, port: u16, base: bool, row: Option<&TaskHandle>) -> i32 {
+    let quiet = row.is_some();
+    // print! routed to the block when there is one, plain stdout otherwise.
+    macro_rules! say {
+        ($($arg:tt)*) => {
+            match row {
+                Some(r) => r.emit(&format!($($arg)*)),
+                None => println!($($arg)*),
+            }
+        };
+    }
     if let Some(pid) = pid_for_port(cfg, port) {
-        println!("✓ {} already running (pid {pid}) on port {port}", t.name);
-        println!("  preview: {}", cfg.url_for(port, &t.name));
+        say!("✓ {} already running (pid {pid}) on port {port}", t.name);
+        say!("  preview: {}", cfg.url_for(port, &t.name));
         let _ = celery::celery_start(cfg, &t.name, false, quiet);
         return 0;
     }
@@ -688,13 +700,13 @@ fn bring_up(cfg: &Config, t: &Target, port: u16, base: bool, quiet: bool) -> i32
             // The caller's checklist is the output; the URL is the one thing it
             // cannot show, since it is allocated here.
             let _ = pid;
-            println!("  {}", cfg.url_for(port, &t.name));
+            say!("  {}", cfg.url_for(port, &t.name));
         }
         Some(pid) => {
             if base {
-                println!("✓ captain started: {} (base)", t.name);
+                say!("✓ captain started: {} (base)", t.name);
             } else {
-                println!("✓ captain started: {}", t.name);
+                say!("✓ captain started: {}", t.name);
             }
             // One label column: every label padded to the longest, so the values line up.
             let mut rows: Vec<(&str, String)> = Vec::new();
@@ -711,11 +723,11 @@ fn bring_up(cfg: &Config, t: &Target, port: u16, base: bool, quiet: bool) -> i32
             rows.push(("log", log.display().to_string()));
             let width = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
             for (label, value) in rows {
-                println!("  {label:<width$}  {value}");
+                say!("  {label:<width$}  {value}");
             }
         }
         None => {
-            println!("⚠ port {port} reserved; server NOT started (spawn manually when ready)");
+            say!("⚠ port {port} reserved; server NOT started (spawn manually when ready)");
         }
     }
     let _ = celery::celery_start(cfg, &t.name, false, quiet);

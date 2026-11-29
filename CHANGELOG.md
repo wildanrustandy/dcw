@@ -6,6 +6,18 @@ catatan rilis di GitHub dan ditampilkan oleh `dcw update` setelah binary diganti
 
 Rilis pertama yang tersedia untuk umum adalah **0.1.0**; tidak ada tag 0.2.1 dan 0.2.3.
 
+## 0.2.16 — 2026-11-29
+
+### Fixed
+
+- Tampilan `dcw new` dengan beberapa worktree tidak lagi menumpuk baris. URL preview tiap
+  worktree dicetak dengan `println!` biasa selagi blok progress masih hidup, sehingga
+  kursor turun satu baris tanpa diketahui bloknya; redraw berikutnya naik dari posisi yang
+  salah dan meninggalkan baris lama di layar, berlipat untuk setiap worktree. Sekarang
+  setiap baris di luar blok ditulis lewat `TaskHandle::emit`: blok dihapus, baris dicetak,
+  blok digambar ulang di bawahnya, jadi kursor selalu sinkron dan hasilnya tetap satu blok
+  rapi (satu baris per worktree).
+
 ## 0.2.15 — 2026-11-29
 
 ### Added
