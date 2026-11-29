@@ -45,9 +45,13 @@ struct Shared {
     tasks: Mutex<Vec<Task>>,
     /// Rows written last time, so the next redraw knows how far to move back up.
     drawn: Mutex<usize>,
-    /// Serializes whole renders (and an `emit`'s erase→print→redraw) so two of them never
-    /// interleave their cursor moves.
+    /// Serializes whole renders so two of them never interleave their cursor moves.
     gate: Mutex<()>,
+    /// Lines passed to `emit` while the block was live. Nothing is written while a draw
+    /// owns the cursor: at the bottom of the window even one newline scrolls the screen
+    /// and shifts every position the block believes in — the smear a real macOS terminal
+    /// showed. `stop()` prints them, after the block.
+    held: Mutex<Vec<String>>,
     tty: bool,
 }
 
@@ -65,6 +69,7 @@ impl Progress {
             tasks: Mutex::new(Vec::new()),
             drawn: Mutex::new(0),
             gate: Mutex::new(()),
+            held: Mutex::new(Vec::new()),
             tty: std::io::IsTerminal::is_terminal(&std::io::stderr()),
         });
         let stopped = Arc::new(AtomicBool::new(false));
@@ -100,8 +105,10 @@ impl Progress {
         TaskHandle { idx: tasks.len() - 1, shared: self.shared.clone() }
     }
 
-    /// Stop redrawing and leave the finished block on screen, with the cursor on a fresh
-    /// line below it so the shell prompt does not overwrite the last row.
+    /// Stop redrawing and leave the finished block on screen, then print every held line
+    /// under it and put the cursor on a fresh line so the shell prompt lands clear of the
+    /// block. Held lines come last because nothing may be written while the block owns the
+    /// cursor; they are still printed in the order they were emitted.
     pub fn stop(self) {
         self.stopped.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle {
@@ -109,8 +116,13 @@ impl Progress {
         }
         render(&self.shared, 0, true);
         if self.shared.tty {
+            let mut out = String::from("\n");
+            for line in self.shared.held.lock().map(|h| h.clone()).unwrap_or_default() {
+                out.push_str(&line);
+                out.push('\n');
+            }
             let mut err = std::io::stderr();
-            let _ = err.write_all(b"\n");
+            let _ = err.write_all(out.as_bytes());
             let _ = err.flush();
         }
     }
@@ -150,10 +162,11 @@ impl TaskHandle {
         }
     }
 
-    /// Print a line OUTSIDE the block: the block is erased, the line is written under
-    /// where it stood, and the block is redrawn below that. Any other `println!` while the
-    /// block is live moves the cursor without the block knowing, so the next redraw
-    /// overwrites the wrong rows. Without a draw block it is a plain line.
+    /// Show a line that is not part of the block. It is HELD until `stop()` prints it under
+    /// the finished block — writing it while the block is live would put text at the bottom
+    /// of the window, scroll the screen, and shift every row the block believes in (which
+    /// is what smeared `dcw new` on a real terminal). Without a draw block it is a plain
+    /// line, printed at once.
     pub fn emit(&self, line: &str) {
         self.shared.out_of_band(line);
     }
@@ -208,39 +221,21 @@ impl Shared {
         }
     }
 
-    /// Erase the block, write `line` where it stood, and redraw the block underneath — all
-    /// in one downward pass, so nothing scrolls and no gap can open between line and block.
-    /// Holds the draw gate for the whole move so the redraw thread cannot slip in.
+    /// Take a line for the block to print when it stops — or print it at once when there is
+    /// no block. Nothing touches the terminal here, so a draw and an emit can never
+    /// interleave, and no write ever scrolls the screen out from under the block.
     fn out_of_band(&self, line: &str) {
-        if !self.tty {
-            println!("{line}");
-            return;
+        match self.held.lock() {
+            Ok(mut held) => held.push(line.to_string()),
+            // Poisoned: a held line is lost, which beats dropping the line on the floor.
+            Err(e) => {
+                if !self.tty {
+                    println!("{line}");
+                } else {
+                    e.into_inner().push(line.to_string());
+                }
+            }
         }
-        let _gate = self.gate.lock();
-        let Ok(tasks) = self.tasks.lock() else { return };
-        let Ok(mut drawn) = self.drawn.lock() else { return };
-        let width = tasks.iter().map(|t| t.label.chars().count()).max().unwrap_or(0);
-        let mut buf = String::new();
-        // The cursor sits on the block's LAST row, so moving to its first is `drawn - 1`.
-        let back = drawn.saturating_sub(1);
-        if back > 0 {
-            buf.push_str(&format!("\x1b[{back}A"));
-        }
-        // First row of the block becomes the emitted line; each block row follows one row
-        // down. Every step clears its line first, so the old block leaves no residue and,
-        // because the pass only ever moves down, it never scrolls the view.
-        // shortcut: assumes the block has not shrunk (`dcw new` only ever adds rows), so
-        // rows of a longer old block below the new one are not cleared here.
-        buf.push_str("\r\x1b[K");
-        buf.push_str(line);
-        for t in tasks.iter() {
-            buf.push_str("\n\r\x1b[K");
-            buf.push_str(&line_for(t, 0, width, false));
-        }
-        *drawn = tasks.len();
-        let mut err = std::io::stderr();
-        let _ = write!(err, "{buf}");
-        let _ = err.flush();
     }
 }
 
@@ -263,6 +258,14 @@ fn render(shared: &Shared, frame: usize, final_pass: bool) {
 }
 
 /// The bytes `render` writes, so a test can inspect them without a terminal.
+///
+/// The cursor is on the last row of the block as drawn from `*drawn` rows, and it must end
+/// on the last row of `tasks`. The block may GROW (`dcw new` adds its rows after the fetch
+/// row): writing those new rows at the bottom of the window scrolls the screen, and the
+/// block's row positions move up with it — so `drawn` shrinks by exactly the new rows, and
+/// the cursor-up lands on the FIRST row of the longer block instead of its second.
+/// Getting this wrong leaves old rows above the new block: `dcw new` with many worktrees
+/// grew a duplicate fetch/status block above itself in a short terminal.
 fn render_to(
     out: &mut Vec<u8>,
     tasks: &[Task],
@@ -271,7 +274,8 @@ fn render_to(
     final_pass: bool,
 ) {
     let width = tasks.iter().map(|t| t.label.chars().count()).max().unwrap_or(0);
-    let back = (*drawn).min(tasks.len()).saturating_sub(1);
+    let grew = tasks.len().saturating_sub(*drawn);
+    let back = (*drawn).saturating_sub(grew).saturating_sub(1);
     if back > 0 {
         out.extend_from_slice(format!("\x1b[{back}A").as_bytes());
     }
@@ -473,6 +477,7 @@ mod tests {
             tasks: Mutex::new(vec![task("fetch", ""), task("wt1", "")]),
             drawn: Mutex::new(0),
             gate: Mutex::new(()),
+            held: Mutex::new(Vec::new()),
             tty: true,
         });
         // Two renders in a row must be byte-identical work: the second moves back 1 row and
@@ -496,19 +501,49 @@ mod tests {
         let second = text.rsplit("\x1b[1A").next().unwrap();
         assert_eq!(second.matches("\r\x1b[K").count(), 2, "{second:?}");
     }
+
+    // A growing block's new rows scroll the window, so the draw must move up by the new-row
+    // count and start one row higher — otherwise the old rows are left above the block.
+    // `dcw new` grows the block from its fetch row to one row per worktree.
     #[test]
+    fn growth_makes_the_redraw_start_above_the_old_block() {
+        let tasks = vec![task("fetch", ""), task("wt1", ""), task("wt2", "")];
+        let mut drawn = 1; // only the fetch row was on screen
+        let mut out = Vec::new();
+        render_to(&mut out, &tasks, &mut drawn, 0, false);
+        let text = String::from_utf8(out).unwrap();
+        // cursor sits on the 1 old row => back = 1 - 2 new rows => clamped to 0 (top row)
+        assert!(!text.starts_with("\x1b["), "at the top: no cursor-up: {text:?}");
+        assert_eq!(drawn, 3);
+        assert!(text.contains("wt2"), "{text:?}");
+
+        // Normal, no-growth case still moves back one row for one step.
+        let mut out = Vec::new();
+        render_to(&mut out, &tasks, &mut drawn, 0, false);
+        assert!(String::from_utf8(out).unwrap().starts_with("\x1b[2A"));
+    }
+
+    #[test]
+    // An emitted line must never be written while the block is live — at the bottom of a
+    // window that write scrolls the screen and desyncs every row. It waits in `held` and
+    // leaves the block untouched.
     fn emit_does_not_desync_the_block() {
         let shared = Arc::new(Shared {
             tasks: Mutex::new(vec![task("fetch", ""), task("wt1", "")]),
             drawn: Mutex::new(2),
             gate: Mutex::new(()),
+            held: Mutex::new(Vec::new()),
             tty: true,
         });
         let row = TaskHandle { idx: 1, shared: shared.clone() };
         row.emit("  https://preview-url");
-        // The block was erased and redrawn under the emitted line: `drawn` is the row
-        // count again, and neither task changed.
-        assert_eq!(*shared.drawn.lock().unwrap(), 2);
+        row.emit("  https://preview-url-2");
+        assert_eq!(
+            *shared.held.lock().unwrap(),
+            vec!["  https://preview-url", "  https://preview-url-2"],
+            "emitted lines wait for stop(), in order"
+        );
+        assert_eq!(*shared.drawn.lock().unwrap(), 2, "emit must not move the block");
         let tasks = shared.tasks.lock().unwrap();
         assert_eq!(tasks[1].label, "wt1");
         assert!(!tasks[1].done, "emit must not touch row state");
@@ -524,6 +559,7 @@ mod tests {
             tasks: Mutex::new(Vec::new()),
             drawn: Mutex::new(0),
             gate: Mutex::new(()),
+            held: Mutex::new(Vec::new()),
             tty: true,
         });
         let rows: Vec<TaskHandle> = (0..8)
