@@ -45,6 +45,9 @@ struct Shared {
     tasks: Mutex<Vec<Task>>,
     /// Rows written last time, so the next redraw knows how far to move back up.
     drawn: Mutex<usize>,
+    /// Serializes whole renders (and an `emit`'s erase→print→redraw) so two of them never
+    /// interleave their cursor moves.
+    gate: Mutex<()>,
     tty: bool,
 }
 
@@ -61,6 +64,7 @@ impl Progress {
         let shared = Arc::new(Shared {
             tasks: Mutex::new(Vec::new()),
             drawn: Mutex::new(0),
+            gate: Mutex::new(()),
             tty: std::io::IsTerminal::is_terminal(&std::io::stderr()),
         });
         let stopped = Arc::new(AtomicBool::new(false));
@@ -140,6 +144,15 @@ impl TaskHandle {
         }
     }
 
+    /// Print a line OUTSIDE the block: the block is erased, the line is written, and the
+    /// block is redrawn under it. Any other `println!` while the block is live leaves the
+    /// cursor one row lower than the block believes, so the next redraw scrolls instead of
+    /// overwriting — which is what piled a duplicate of the whole block onto the screen for
+    /// every URL `dcw new` printed. Without a draw block it is a plain line.
+    pub fn emit(&self, line: &str) {
+        self.shared.out_of_band(line);
+    }
+
     /// Finish the row showing `verb` as its result ("✓ test-fix  aborted  6s"). Without
     /// a draw block it prints the same line plainly.
     pub fn finish(&self, verb: &str) {
@@ -189,6 +202,42 @@ impl Shared {
             }
         }
     }
+
+    /// Erase the block, write `line` where it stood, and redraw the block underneath.
+    /// Holds the draw gate for the whole move so the redraw thread cannot slip between
+    /// the erase and the redraw.
+    fn out_of_band(&self, line: &str) {
+        if !self.tty {
+            println!("{line}");
+            return;
+        }
+        let _gate = self.gate.lock();
+        let Ok(tasks) = self.tasks.lock() else { return };
+        let Ok(mut drawn) = self.drawn.lock() else { return };
+        let width = tasks.iter().map(|t| t.label.chars().count()).max().unwrap_or(0);
+        let mut buf = String::new();
+        if *drawn > 0 {
+            buf.push_str(&format!("\x1b[{}A", *drawn));
+        }
+        for _ in 0..*drawn {
+            buf.push_str("\r\x1b[K\n");
+        }
+        buf.push_str("\r\x1b[K");
+        buf.push_str(line);
+        buf.push('\n');
+        // The block now sits BELOW the line, so it is drawn fresh with no cursor-up.
+        *drawn = 0;
+        for t in tasks.iter() {
+            buf.push_str("\r\x1b[K");
+            buf.push_str(&line_for(t, 0, width, false));
+            buf.push('\n');
+        }
+        buf.push_str("\r\x1b[K");
+        *drawn = tasks.len();
+        let mut err = std::io::stderr();
+        let _ = write!(err, "{buf}");
+        let _ = err.flush();
+    }
 }
 
 /// Redraw the block: move back over the rows written last time, rewrite each one, and
@@ -197,6 +246,7 @@ fn render(shared: &Shared, frame: usize, final_pass: bool) {
     if !shared.tty {
         return;
     }
+    let _gate = shared.gate.lock();
     let Ok(tasks) = shared.tasks.lock() else { return };
     let Ok(mut drawn) = shared.drawn.lock() else { return };
     let width = tasks.iter().map(|t| t.label.chars().count()).max().unwrap_or(0);
@@ -390,6 +440,27 @@ mod tests {
         p.stop();
     }
 
+    // `emit` writes a line between two draws without moving the block: after it, the next
+    // render must still erase exactly the block's own rows (no leftovers, no duplicates).
+    // Built with tty forced on — the non-tty branch is a plain println.
+    #[test]
+    fn emit_does_not_desync_the_block() {
+        let shared = Arc::new(Shared {
+            tasks: Mutex::new(vec![task("fetch", ""), task("wt1", "")]),
+            drawn: Mutex::new(2),
+            gate: Mutex::new(()),
+            tty: true,
+        });
+        let row = TaskHandle { idx: 1, shared: shared.clone() };
+        row.emit("  https://preview-url");
+        // The block was erased and redrawn under the emitted line: `drawn` is the row
+        // count again, and neither task changed.
+        assert_eq!(*shared.drawn.lock().unwrap(), 2);
+        let tasks = shared.tasks.lock().unwrap();
+        assert_eq!(tasks[1].label, "wt1");
+        assert!(!tasks[1].done, "emit must not touch row state");
+    }
+
     // step()/finish() are what `abort` reports through, and `abort` runs one thread per
     // worktree. The risk is index cross-talk: row N must never pick up row M's note.
     // cargo test's stderr is not a tty, so build the block with tty forced on — that is
@@ -399,6 +470,7 @@ mod tests {
         let shared = Arc::new(Shared {
             tasks: Mutex::new(Vec::new()),
             drawn: Mutex::new(0),
+            gate: Mutex::new(()),
             tty: true,
         });
         let rows: Vec<TaskHandle> = (0..8)
