@@ -80,7 +80,16 @@ pub fn find_target(cfg: &Config, arg: &str) -> Option<Target> {
     }
     for wt in git::list_worktrees(&cfg.repo) {
         let name = worktree_name(cfg, &wt);
-        if name != arg && wt.branch.as_deref() != Some(arg) {
+        // An ADE worktree's git-visible name is its whole path; it is also addressable
+        // by the last path component (sc-frozen-helium-2ab4), which is what its ADE
+        // calls it — but never in the same pass as an exact name/branch match, so a
+        // dcw worktree named `foo` keeps beating a foreign one also ending in `foo`.
+        let short = wt
+            .dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name != arg && wt.branch.as_deref() != Some(arg) && short != arg {
             continue;
         }
         // The main checkout may appear in git's worktree list: canonicalize it.
@@ -542,28 +551,12 @@ fn create_one(cfg: &Config, branch: &str, batch: Option<(&TaskHandle, Option<Str
         }
     }
 
-    // .env first (the worktree's own copy), then the private files and the per-worktree
-    // .env/.db.json values. All of it is reported as a few summary rows, not one per path.
     // A batch row is named after the worktree, so it needs the phase; a single run's row
     // is already labelled `config`.
     if batch_row.is_some() {
         phase_row.step("configuring");
     }
-    for name in ["hmx/.env", ".env"] {
-        let src = cfg.repo.join(name);
-        let dst = cfg.dir_for(branch).join(name);
-        if src.is_file() && !dst.exists() {
-            if let Some(parent) = dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::copy(&src, &dst);
-        }
-    }
-
-    // Side effects only: the paths and the .env/.db.json values are written, but the
-    // checklist above is the whole output of `dcw new`, so they print nothing.
-    let _ = db::copy_private_paths(cfg, branch);
-    let _ = db::set_worktree_env(cfg, branch);
+    configure_worktree(cfg, branch);
 
     let port = match port_alloc(cfg, branch) {
         Ok(p) => p,
@@ -627,6 +620,62 @@ fn write_cd_file(dir: &Path) {
 /// Start server + worker for an EXISTING worktree (or the base branch, which runs
 /// in $REPO itself). Never creates a worktree — that is `dcw new`'s job.
 ///
+/// Copy the repo's .env and private files into a worktree and stamp its per-tree
+/// values (DATABASE_NAME, HMX_INSTANCE_NAMESPACE, db.json). Every step no-ops on a
+/// tree that already has the file, which is what lets `start` reuse this for
+/// worktrees created outside dcw (an ADE, or a plain `git worktree add`).
+fn configure_worktree(cfg: &Config, branch: &str) {
+    for name in ["hmx/.env", ".env"] {
+        let src = cfg.repo.join(name);
+        let dst = cfg.dir_for(branch).join(name);
+        if src.is_file() && !dst.exists() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+
+    // Side effects only: the paths and the .env/.db.json values are written; the
+    // caller's checklist is the whole output.
+    let _ = db::copy_private_paths(cfg, branch);
+    let _ = db::set_worktree_env(cfg, branch);
+}
+
+/// True when a tree is already provisioned: its .env exists AND already points at
+/// this tree's own database. A bare .env copied in by an ADE (or committed) still
+/// carrying the repo-wide DATABASE_NAME does not count — that tree would share the
+/// base DB until it gets its own clone.
+fn worktree_configured(dir: &Path, own_db: &str) -> bool {
+    !own_db.is_empty() && db::env_value(&dir.join("hmx/.env"), "DATABASE_NAME") == own_db
+}
+
+/// Make a worktree created outside wt_dir addressable under `wt_dir/<name>` via a
+/// symlink, so every `dir_for()` consumer (celery cwd, .env/db.json stamping, log
+/// paths) reaches the real tree. A no-op for worktree-relative targets, and for a
+/// foreign tree whose link already points where it should.
+fn link_ade_worktree(cfg: &Config, t: &Target) {
+    let link = cfg.wt_dir.join(&t.name);
+    if link == t.dir || std::fs::read_link(&link).is_ok_and(|p| p == t.dir) {
+        return;
+    }
+    // The link name is an identity: if something else is sitting on it, a dcw
+    // worktree or a stale link, leave it — find_target still returns the real dir.
+    if link.exists() || link.symlink_metadata().is_ok() {
+        eprintln!(
+            "warning: wt_dir/{} is taken; {} keeps its real path as identity",
+            t.name, t.name
+        );
+        return;
+    }
+    if let Err(e) = std::os::unix::fs::symlink(&t.dir, &link) {
+        eprintln!("warning: cannot link {} -> {}: {}", link.display(), t.dir.display(), e);
+    }
+}
+
+/// Start server + worker for an EXISTING worktree (or the base branch, which runs
+/// in $REPO itself). Never creates a worktree — that is `dcw new`'s job.
+///
 /// `name` is the WORKTREE name (its directory under .worktrees/), not the branch
 /// checked out in it: a worktree keeps its name, port, logs, and worker when you
 /// `git switch` inside it. A branch name is still accepted and resolved to the
@@ -657,6 +706,20 @@ pub fn start(cfg: &Config, name: Option<String>) -> i32 {
             }
         }
         return bring_up(cfg, &target, cfg.port_base, true, None);
+    }
+
+    // A worktree created outside dcw (an ADE such as super.engineering, or a plain
+    // `git worktree add`) reaches `start` with no per-tree .env, DB, or Redis
+    // namespace — even when the ADE copied a .env in, it still points at the base
+    // DB. Provision it here so `start` is the only entry point those trees need;
+    // dcw-created trees are already configured and skip everything.
+    if !worktree_configured(&target.dir, &cfg.db_name(&target.name)) {
+        link_ade_worktree(cfg, &target);
+        configure_worktree(cfg, &target.name);
+        let (db_lines, _) = db::db_clone(cfg, &target.name);
+        for line in db_lines {
+            println!("{line}");
+        }
     }
 
     let port = match port_alloc(cfg, &target.name) {
@@ -886,6 +949,13 @@ pub fn abort_one(cfg: &Config, name: &str, wt: &Path, port: Option<u16>, row: &T
     if wt.exists() && !git::worktree_remove(&cfg.repo, wt) {
         row.step(&format!("warning: could not remove {}", wt.display()));
     }
+    // An adopted foreign worktree (an ADE's) also leaves its wt_dir/<name> symlink —
+    // remove it so the identity slot frees up. Symlink only: a real directory under
+    // wt_dir belongs to git's worktree_remove above, not to us.
+    let link = cfg.wt_dir.join(name);
+    if std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = std::fs::remove_file(&link);
+    }
     git::branch_delete(&cfg.repo, name);
     if let Some(branch) = checked_out {
         if branch != name {
@@ -988,7 +1058,14 @@ pub fn worktree_name(cfg: &Config, wt: &git::Worktree) -> String {
             return rel.to_string_lossy().into_owned();
         }
     }
-    wt.dir.to_string_lossy().into_owned()
+    // A worktree dcw did not create (an ADE's, or a manual `git worktree add`): its
+    // identity is its directory's last component, matching the symlink provisioning
+    // places in wt_dir — never the whole path, which would blow past postgres's
+    // 63-char db-name limit and collide with every sibling ADE worktree.
+    wt.dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| wt.dir.to_string_lossy().into_owned())
 }
 
 /// True when both paths point at the same directory once symlinks are resolved.
@@ -1148,6 +1225,97 @@ mod tests {
 
     fn info(branch: &str, pid: i32) -> registry::PortInfo {
         registry::PortInfo { branch: branch.into(), pid, started_at: None }
+    }
+
+    fn test_cfg(root: &Path) -> Config {
+        Config {
+            repo: root.join("repo"),
+            venv: root.join("venv"),
+            base: "main".into(),
+            port_base: 4200,
+            port_max: 4300,
+            domain: None,
+            user: "t".into(),
+            celery_enabled: false,
+            celery_queues: String::new(),
+            celery_concurrency: 2,
+            celery_loglevel: "INFO".into(),
+            config_file: root.join("config"),
+            state_dir: root.join("state"),
+            logs_dir: root.join("state/logs"),
+            reg_file: root.join("state/ports.json"),
+            lock_dir: root.join("state/.lock"),
+            celery_state_dir: root.join("state/celery"),
+            wt_dir: root.join("wt"),
+        }
+    }
+
+    #[test]
+    fn configure_worktree_stamps_env_db_and_namespace() {
+        let root = std::env::temp_dir().join(format!("dcw-test-provision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = test_cfg(&root);
+        std::fs::create_dir_all(cfg.repo.join("hmx/hmx")).unwrap();
+        std::fs::write(cfg.repo.join("hmx/.env"), "DATABASE_NAME=main_db\nHMX_INSTANCE_NAMESPACE=mainns\n").unwrap();
+        std::fs::write(cfg.repo.join("hmx/hmx/db.json"), "{\"default\": {\"NAME\": \"main_db\"}}").unwrap();
+        std::fs::write(cfg.repo.join("CLAUDE.md"), "# guide\n").unwrap();
+
+        let wt = cfg.wt_dir.join("feat-x");
+        assert!(!worktree_configured(&wt, "feat_x"));
+        configure_worktree(&cfg, "feat-x");
+
+        let env = std::fs::read_to_string(wt.join("hmx/.env")).unwrap();
+        assert!(env.contains("DATABASE_NAME=feat_x"), "{env}");
+        assert!(env.contains("HMX_INSTANCE_NAMESPACE=mainns-feat_x"), "{env}");
+        assert!(wt.join("CLAUDE.md").is_file());
+        let db_json = std::fs::read_to_string(wt.join("hmx/hmx/db.json")).unwrap();
+        assert!(db_json.contains("feat_x"), "{db_json}");
+        assert!(worktree_configured(&wt, "feat_x"));
+
+        // An ADE-copied .env still carrying the repo-wide db does NOT count as
+        // configured — that tree must get its own DB, not share the base one.
+        std::fs::write(wt.join("hmx/.env"), "DATABASE_NAME=main_db\n").unwrap();
+        assert!(!worktree_configured(&wt, "feat_x"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // `git` shell-outs are fair game here: db.rs's add_git_exclude already runs git
+    // from configure_worktree in the test above, and this is the ADE entry scenario.
+    fn run_git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(ok, "git {:?} failed in {}", args, dir.display());
+    }
+
+    #[test]
+    fn find_target_matches_foreign_worktree_by_short_name() {
+        let root = std::env::temp_dir().join(format!("dcw-test-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = test_cfg(&root);
+        let wt_path = root.join("elsewhere").join("sc-frozen-helium-2ab4");
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::create_dir_all(&cfg.repo).unwrap();
+        run_git(&cfg.repo, &["init", "-q", "-b", "main"]);
+        run_git(&cfg.repo, &["commit", "--allow-empty", "-m", "x"]);
+        run_git(&cfg.repo, &["worktree", "add", wt_path.to_str().unwrap(), "-b", "sc-frozen-helium-2ab4"]);
+        // wt_dir does not even contain the foreign worktree; the repo is elsewhere.
+        std::fs::create_dir_all(&cfg.wt_dir).unwrap();
+        cfg.base = "main".into();
+
+        let t = find_target(&cfg, "sc-frozen-helium-2ab4").expect("short name resolves");
+        assert_eq!(t.name, "sc-frozen-helium-2ab4");
+        assert_eq!(t.dir, wt_path.canonicalize().unwrap());
+        assert_eq!(t.branch.as_deref(), Some("sc-frozen-helium-2ab4"));
+        // The identity db name stays short, far from the 63-char limit.
+        assert_eq!(cfg.db_name(&t.name), "sc_frozen_helium_2ab4");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

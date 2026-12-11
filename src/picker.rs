@@ -82,11 +82,14 @@ fn worktree_rows(cfg: &Config) -> Vec<WtRow> {
 
     let mut rows = Vec::new();
     for wt in git::list_worktrees(&cfg.repo) {
-        // only dcw-managed worktrees (inside .worktrees/)
-        if !git::is_managed_worktree(&wt.dir, &cfg.wt_dir) {
+        let name = crate::commands::worktree_name(cfg, &wt);
+        // dcw-managed worktrees (inside .worktrees/) plus foreign ones dcw has
+        // adopted: the wt_dir/<name> symlink `dcw start` provisioning leaves behind.
+        // A foreign worktree dcw never started is not a captain — keep it off menus.
+        let adopted = std::fs::read_link(cfg.wt_dir.join(&name)).is_ok_and(|p| p == wt.dir);
+        if !git::is_managed_worktree(&wt.dir, &cfg.wt_dir) && !adopted {
             continue;
         }
-        let name = crate::commands::worktree_name(cfg, &wt);
         let branch = wt.branch.clone().unwrap_or_default();
         let (port, pid) = by_key
             .get(&name)
@@ -676,5 +679,62 @@ mod tests {
             ..row("PRD_INV_1", "5201", true)
         };
         assert_eq!(switched.label(), "PRD_INV_1 → fix/login");
+    }
+
+    /// A foreign worktree (an ADE's, outside wt_dir) joins the menus only once dcw has
+    /// adopted it — the wt_dir/<name> symlink from `dcw start` provisioning. Before
+    /// that it is not a captain and must stay off `start`/`stop`/`abort`/`jump`.
+    #[test]
+    fn foreign_worktree_appears_only_once_adopted() {
+        let root = std::env::temp_dir().join(format!("dcw-test-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = Config {
+            repo: root.join("repo"),
+            venv: root.join("venv"),
+            base: "main".into(),
+            port_base: 4200,
+            port_max: 4300,
+            domain: None,
+            user: "t".into(),
+            celery_enabled: false,
+            celery_queues: String::new(),
+            celery_concurrency: 2,
+            celery_loglevel: "INFO".into(),
+            config_file: root.join("config"),
+            state_dir: root.join("state"),
+            logs_dir: root.join("state/logs"),
+            reg_file: root.join("state/ports.json"),
+            lock_dir: root.join("state/.lock"),
+            celery_state_dir: root.join("state/celery"),
+            wt_dir: root.join("wt"),
+        };
+        let foreign = root.join("elsewhere").join("sc-frozen-helium-2ab4");
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::create_dir_all(&cfg.wt_dir).unwrap();
+        std::fs::create_dir_all(&cfg.repo).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["commit", "--allow-empty", "-m", "x"],
+            vec!["worktree", "add", foreign.to_str().unwrap(), "-b", "sc-frozen-helium-2ab4"],
+        ] {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cfg.repo)
+                .args(&args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            assert!(ok, "git {args:?} failed");
+        }
+
+        assert!(worktree_rows(&cfg).is_empty(), "not adopted yet — no rows");
+        // The symlink target must be the canonical path: git worktree list reports
+        // realpaths, and /var is a symlink to /private/var on macOS.
+        std::os::unix::fs::symlink(foreign.canonicalize().unwrap(), cfg.wt_dir.join("sc-frozen-helium-2ab4")).unwrap();
+        let rows = worktree_rows(&cfg);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "sc-frozen-helium-2ab4");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

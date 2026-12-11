@@ -6,6 +6,25 @@ catatan rilis di GitHub dan ditampilkan oleh `dcw update` setelah binary diganti
 
 Rilis pertama yang tersedia untuk umum adalah **0.1.0**; tidak ada tag 0.2.1 dan 0.2.3.
 
+## 0.2.18 — 2026-12-11
+
+### Added
+
+- `dcw start` kini bisa menjalankan worktree yang dibuat di luar dcw — oleh ADE/IDE
+  (super.engineering, Orca, t3code) atau `git worktree add` manual. Worktree seperti itu
+  dipanggil dengan nama pendeknya (`dcw start sc-frozen-helium-2ab4`) maupun nama
+  branch-nya. Nama pendek menjadi identitas dcw-nya (port, log, DB, pidfile) lewat
+  symlink `wt_dir/<nama>` ke direktori aslinya, dan `start` menjalankan provisioning
+  yang sama dengan `dcw new`: clone DB dari DB utama, salin `.env` + file privat, lalu
+  tulis `DATABASE_NAME` + `HMX_INSTANCE_NAMESPACE` milik worktree itu (`.env` bawaan
+  ADE yang masih menunjuk DB utama ditimpa — sebelumnya dua worktree ADE bisa
+  diam-diam berbagi DB utama). Semuanya idempoten: worktree yang `.env`-nya sudah
+  menunjuk DB-nya sendiri (semua buatan `dcw new`) tidak tersentuh. Menu
+  `start`/`stop`/`restart`/`abort`/`jump` ikut mengenal worktree yang sudah diadopsi
+  dcw, dan `dcw abort` membersihkan symlink-nya. Peringatan: `dcw abort` pada worktree
+  ADE akan menghapus direktori milik ADE tersebut — jangan di-abort selagi sesi
+  ADE-nya masih terbuka di sana.
+
 ## 0.2.17 — 2026-11-29
 
 ### Fixed
