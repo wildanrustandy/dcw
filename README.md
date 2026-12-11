@@ -28,6 +28,7 @@ dcw init --yes --repo ~/work/hmx --venv ~/work/venv --port-base 5300 --port-max 
 ```
 dcw new <branch...>     buat worktree (clone DB + file privat + namespace Redis), jalankan, lalu cd ke folder hmx-nya
 dcw start [worktree]    jalankan server+worker untuk worktree ATAU repo utama yang SUDAH ADA
+                        (worktree buatan luar dcw di-provision otomatis saat pertama di-start)
 dcw stop [worktree]     stop server+worker (worktree & DB tetap); `dcw stop all` hentikan semua
 dcw restart [worktree]  stop lalu start server+worker (worktree & DB tetap)
 dcw jump                pilih worktree → cd ke folder hmx-nya
@@ -46,6 +47,19 @@ dcw uninstall           hapus dcw dari mesin
 **`new` vs `start`**: `new` hanya untuk worktree yang belum ada; `start` hanya yang sudah
 ada. Tanpa argumen, `start`/`stop`/`restart`/`abort`/`logs`/`jump` membuka **menu panah**
 (butuh TTY; di script/cron, sebut worktree secara eksplisit).
+
+**Worktree buatan ADE/IDE bisa langsung di-`start`.** Worktree yang dibuat di luar dcw —
+oleh agent IDE (super.engineering, Orca, dsb.) atau `git worktree add` manual — tetap
+terlihat oleh `dcw list` dan bisa dipanggil dengan nama pendeknya
+(`dcw start sc-frozen-helium-2ab4`) maupun nama branch-nya. Nama pendek itu menjadi
+identitas dcw-nya: `start` membuat symlink `wt_dir/<nama>` ke direktori aslinya, lalu
+menjalankan provisioning yang sama dengan `new` (clone DB dari DB utama, salin `.env` +
+file privat, tulis `DATABASE_NAME` + `HMX_INSTANCE_NAMESPACE`) sebelum menyalakan
+server + worker. `.env` yang disalin ADE masih menunjuk DB utama — dcw menimpanya
+dengan DB milik worktree ini. Semuanya idempoten: worktree yang `.env`-nya sudah
+menunjuk DB-nya sendiri (semua buatan `dcw new`) tidak tersentuh sama sekali. Satu
+peringatan: `dcw abort` pada worktree seperti itu akan menghapus direktori milik ADE
+tersebut — jangan di-abort selagi sesi ADE-nya masih terbuka di sana.
 
 **Menu hanya menampilkan yang relevan.** `dcw stop` (tanpa argumen) hanya menampilkan
 worktree yang sedang **up** — yang mati tidak bisa di-stop, jadi barisnya cuma membuat yang
