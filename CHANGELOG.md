@@ -6,6 +6,18 @@ catatan rilis di GitHub dan ditampilkan oleh `dcw update` setelah binary diganti
 
 Rilis pertama yang tersedia untuk umum adalah **0.1.0**; tidak ada tag 0.2.1 dan 0.2.3.
 
+## 0.2.21 — 2026-12-12
+
+### Fixed
+
+- `dcw start` pada worktree yang perlu di-provision kini menampilkan progress selama
+  clone DB berjalan (spinner + detik berjalan + hasil `✓ database ready`), bukan diam
+  sampai selesai. Fase linking/configuring tetap dicetak biasa karena cepat.
+- Baris yang dicetak lewat progress block tidak lagi hilang saat output bukan terminal.
+  `emit()` menahannya sampai blok selesai, padahal hanya blok ber-tty yang membuang
+  baris tahanan itu — akibatnya `dcw new`/`dcw start` yang dipipe kehilangan baris
+  seperti URL preview. Sekarang non-tty langsung mencetak.
+
 ## 0.2.20 — 2026-12-12
 
 ### Fixed

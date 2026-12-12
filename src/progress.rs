@@ -225,16 +225,16 @@ impl Shared {
     /// no block. Nothing touches the terminal here, so a draw and an emit can never
     /// interleave, and no write ever scrolls the screen out from under the block.
     fn out_of_band(&self, line: &str) {
+        // Without a block there is nothing to wait for, so print at once. Holding it
+        // would drop the line entirely: `stop()` only flushes `held` when tty.
+        if !self.tty {
+            println!("{line}");
+            return;
+        }
         match self.held.lock() {
             Ok(mut held) => held.push(line.to_string()),
             // Poisoned: a held line is lost, which beats dropping the line on the floor.
-            Err(e) => {
-                if !self.tty {
-                    println!("{line}");
-                } else {
-                    e.into_inner().push(line.to_string());
-                }
-            }
+            Err(e) => e.into_inner().push(line.to_string()),
         }
     }
 }
@@ -547,6 +547,25 @@ mod tests {
         let tasks = shared.tasks.lock().unwrap();
         assert_eq!(tasks[1].label, "wt1");
         assert!(!tasks[1].done, "emit must not touch row state");
+    }
+
+    #[test]
+    // Without a block, stop() flushes nothing, so a held line is a LOST line: a piped
+    // `dcw` run would drop the preview URL entirely. emit must print instead of holding.
+    fn emit_prints_when_there_is_no_block() {
+        let shared = Arc::new(Shared {
+            tasks: Mutex::new(vec![task("wt1", "")]),
+            drawn: Mutex::new(0),
+            gate: Mutex::new(()),
+            held: Mutex::new(Vec::new()),
+            tty: false,
+        });
+        let row = TaskHandle { idx: 0, shared: shared.clone() };
+        row.emit("  https://preview-url");
+        assert!(
+            shared.held.lock().unwrap().is_empty(),
+            "a non-tty emit must print, not wait in `held` (stop() never flushes it)"
+        );
     }
 
     // step()/finish() are what `abort` reports through, and `abort` runs one thread per
