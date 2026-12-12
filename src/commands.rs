@@ -757,11 +757,13 @@ pub fn start(cfg: &Config, name: Option<String>) -> i32 {
         return bring_up(cfg, &target, cfg.port_base, true, None);
     }
 
-    // A worktree created outside dcw (an ADE such as super.engineering, or a plain
-    // `git worktree add`) reaches `start` with no per-tree .env, DB, or Redis
-    // namespace — even when the ADE copied a .env in, it still points at the base
-    // DB. Provision it here so `start` is the only entry point those trees need;
-    // dcw-created trees are already configured and skip everything.
+    // Provisioning a foreign tree clones its DB, which on a real database is minutes of
+    // silence. Report the clone as the same row `dcw new` draws for it, so a slow start
+    // says what it is doing instead of looking hung.
+    //
+    // The block opens AFTER configuring: configure_worktree reports through plain
+    // eprintln, which would otherwise land on the live row's line. Configuring itself is
+    // file copies, fast enough to stay plain.
     //
     // The DB is checked separately from the .env: a previous run whose clone failed
     // leaves .env pointing at a DB that does not exist, and gating on .env alone
@@ -772,16 +774,23 @@ pub fn start(cfg: &Config, name: Option<String>) -> i32 {
         configure_worktree(cfg, &target.name);
     }
     if !configured || !db::db_ready(cfg, &target.name) {
+        let progress = crate::progress::Progress::start();
+        let row = progress.task(&target.name, "cloning database");
         let (db_lines, db_ok) = db::db_clone(cfg, &target.name);
-        for line in db_lines {
-            println!("{line}");
+        // The row already says "cloning database"; only the rest adds anything.
+        for line in db_lines.iter().filter(|l| !l.contains("cloning ")) {
+            row.emit(line.trim_start());
         }
         // Starting a server whose .env points at a DB that was never created would
         // fail later with a confusing Django error; stop here with the real cause.
         if !db_ok && !db::db_ready(cfg, &target.name) {
+            row.finish("failed");
+            progress.stop();
             eprintln!("error: no database for '{}' — not starting its server", target.name);
             return 1;
         }
+        row.finish("database ready");
+        progress.stop();
     }
 
     let port = match port_alloc(cfg, &target.name) {
