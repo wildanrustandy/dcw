@@ -113,22 +113,34 @@ pub fn db_clone(cfg: &Config, branch: &str) -> (Vec<String>, bool) {
         return (out, false);
     }
     let src = default_db_name(cfg);
+    // The source must exist BEFORE either path runs: `createdb -T` would fail with a
+    // different-looking error and the dump/restore fallback would then build an empty
+    // DB and report success. Report the real problem and create nothing.
+    if !db_exists(&conn, &src) {
+        out.push(format!(
+            "  db:      source DB '{src}' does not exist on {}:{} — no clone created for {dst}",
+            conn.host, conn.port
+        ));
+        out.push("  db:      fix hmx/.env DATABASE_NAME (or hmx/hmx/db.json default.NAME) to a DB that exists".into());
+        return (out, false);
+    }
     out.push(format!("  db:      cloning {src} -> {dst}"));
 
     // fast path: template clone
     let createdb = Command::new("createdb")
         .env("PGPASSWORD", &conn.password)
         .args(["-w", "-h", &conn.host, "-p", &conn.port, "-U", &conn.user, "-T", &src, &dst])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if createdb {
+        .output();
+    let createdb_ok = createdb.as_ref().map(|o| o.status.success()).unwrap_or(false);
+    if createdb_ok {
         return (out, true);
     }
-
-    out.push("  db:      template clone failed (source DB in use?); retrying with dump/restore".into());
+    // Report why, instead of guessing "in use": the usual cause IS an open connection
+    // to the template, but it can equally be a permission or version problem.
+    let reason = createdb
+        .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+        .unwrap_or_else(|e| e.to_string());
+    out.push(format!("  db:      template clone failed; retrying with dump/restore ({reason})"));
 
     // fallback: plain create + dump/restore
     let plain = Command::new("createdb")
@@ -144,28 +156,63 @@ pub fn db_clone(cfg: &Config, branch: &str) -> (Vec<String>, bool) {
         return (out, false);
     }
 
-    // pg_dump | psql
-    let dump = Command::new("pg_dump")
+    // pg_dump | psql. pg_dump's own exit status is the one that matters: when it fails
+    // its stdout is empty, so psql consumes nothing and exits 0 — checking psql alone
+    // reads that as a successful restore of an empty DB.
+    let mut dump = match Command::new("pg_dump")
         .env("PGPASSWORD", &conn.password)
         .args(["-w", "-h", &conn.host, "-p", &conn.port, "-U", &conn.user, "--no-owner", "--no-privileges", &src])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .spawn();
-    let Ok(dump) = dump else {
-        out.push(format!("  db:      pg_dump failed; {dst} left empty"));
-        return (out, true);
+        .spawn()
+    {
+        Ok(d) => d,
+        Err(e) => {
+            drop_db(&conn, &dst);
+            out.push(format!("  db:      pg_dump could not run ({e}); {dst} dropped"));
+            return (out, false);
+        }
     };
-    let restore = Command::new("psql")
+    let stdout = dump.stdout.take().expect("stdout is piped");
+    let restored = Command::new("psql")
         .env("PGPASSWORD", &conn.password)
         .args(["-w", "-h", &conn.host, "-p", &conn.port, "-U", &conn.user, "-d", &dst, "-q"])
-        .stdin(dump.stdout.unwrap())
+        .stdin(stdout)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let dumped = dump.wait().map(|s| s.success()).unwrap_or(false);
+    if !dumped || !restored {
+        // Half-restored data is worse than none: the worktree must not run against a
+        // partial clone that looks like a real one.
+        drop_db(&conn, &dst);
+        let which = if !dumped { "pg_dump failed" } else { "restore into {dst} failed" };
+        out.push(format!("  db:      {which}; {dst} dropped — worktree has NO database"));
+        return (out, false);
+    }
+    (out, true)
+}
+
+/// Drop a DB, ignoring failure (`--if-exists`): used to remove a clone that turned out
+/// incomplete, so a partial copy never masquerades as a usable database.
+fn drop_db(conn: &Conn, name: &str) {
+    let _ = Command::new("dropdb")
+        .env("PGPASSWORD", &conn.password)
+        .args(["-w", "-h", &conn.host, "-p", &conn.port, "-U", &conn.user, "--if-exists", name])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
-    if !restore.map(|s| s.success()).unwrap_or(false) {
-        out.push(format!("  db:      restore failed; {dst} may be empty"));
+}
+
+/// True when the branch's DB exists right now. `start` uses it to decide whether a
+/// failed clone (or no clone at all) should stop the server from coming up.
+pub fn db_ready(cfg: &Config, branch: &str) -> bool {
+    if crate::process::which("psql").is_none() {
+        return false;
     }
-    (out, true)
+    db_exists(&conn_vars(cfg), &cfg.db_name(branch))
 }
 
 /// Drop the branch's DB. Non-fatal (dcw warns and keeps the DB on failure).
@@ -364,5 +411,135 @@ fn add_git_exclude(wt: &Path, name: &str) {
         s.push_str(&entry);
         s.push('\n');
         let _ = std::fs::write(&exclude, s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Put stub psql/createdb/pg_dump/dropdb first on PATH for the duration of a test,
+    /// with the real PATH appended so `git` (used by sibling tests) still resolves.
+    /// Restored on drop, panic included.
+    struct StubPath {
+        original: std::ffi::OsString,
+        dir: std::path::PathBuf,
+    }
+
+    impl StubPath {
+        fn install(dir: &Path) -> StubPath {
+            let original = std::env::var_os("PATH").unwrap_or_default();
+            let mut joined = dir.as_os_str().to_os_string();
+            joined.push(":");
+            joined.push(&original);
+            std::env::set_var("PATH", joined);
+            StubPath { original, dir: dir.to_path_buf() }
+        }
+    }
+
+    impl Drop for StubPath {
+        fn drop(&mut self) {
+            std::env::set_var("PATH", &self.original);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn clone_never_fakes_success() {
+        let root = std::env::temp_dir().join(format!("dcw-test-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        // One stub for every tool: behaviour by argv[0]. Existence probes print 1 only
+        // for the DB named in $DCW_TEST_EXISTS; the destination always reads as absent.
+        let stub = bin.join("stub");
+        std::fs::write(
+            &stub,
+            r#"#!/bin/sh
+case "$(basename "$0")" in
+  psql)
+    case "$*" in
+      *"datname = '$DCW_TEST_EXISTS'"*) echo 1; exit 0 ;;
+    esac
+    exit 0 ;;
+  createdb)
+    case "$*" in *" -T "*) echo "template failed" >&2; exit 1 ;; esac
+    : > "$DCW_TEST_CREATEDB_MARKER"; exit 0 ;;
+  pg_dump) exit 1 ;;
+  dropdb) : > "$DCW_TEST_DROP_MARKER"; exit 0 ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        // Without the exec bit `Command::new("psql")` fails with EACCES and every
+        // existence probe reads as "missing".
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for tool in ["psql", "createdb", "pg_dump", "dropdb"] {
+            std::os::unix::fs::symlink(&stub, bin.join(tool)).unwrap();
+        }
+        let _path = StubPath::install(&bin);
+        std::env::set_var("DCW_TEST_CREATEDB_MARKER", root.join("createdb.ran"));
+        std::env::set_var("DCW_TEST_DROP_MARKER", root.join("drop.ran"));
+
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("hmx/hmx")).unwrap();
+        std::fs::write(repo.join("hmx/.env"), "DATABASE_USER=u\nDATABASE_PASSWORD=p\n").unwrap();
+        let cfg = Config {
+            repo: repo.clone(),
+            venv: root.join("venv"),
+            base: "main".into(),
+            port_base: 4200,
+            port_max: 4300,
+            domain: None,
+            user: "t".into(),
+            celery_enabled: false,
+            celery_queues: String::new(),
+            celery_concurrency: 2,
+            celery_loglevel: "INFO".into(),
+            config_file: root.join("config"),
+            state_dir: root.join("state"),
+            logs_dir: root.join("state/logs"),
+            reg_file: root.join("state/ports.json"),
+            lock_dir: root.join("state/.lock"),
+            celery_state_dir: root.join("state/celery"),
+            wt_dir: root.join("wt"),
+        };
+        let set_src = |name: &str| {
+            std::fs::write(
+                repo.join("hmx/hmx/db.json"),
+                format!("{{\"default\": {{\"NAME\": \"{name}\"}}}}"),
+            )
+            .unwrap();
+        };
+
+        // 1. Source DB missing: clone nothing, say so, never create a DB.
+        set_src("missing_src");
+        std::env::set_var("DCW_TEST_EXISTS", "nothing_here");
+        let (lines, created) = db_clone(&cfg, "wt_db");
+        assert!(!created, "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("does not exist")), "{lines:?}");
+        assert!(!root.join("createdb.ran").exists(), "no DB may be created when the source is absent");
+
+        // 2. Source present but pg_dump fails: the destination must be DROPPED, not
+        //    left as an empty DB that looks like a successful clone (psql exits 0 on
+        //    empty stdin, which is what made the old code report success).
+        set_src("real_src");
+        std::env::set_var("DCW_TEST_EXISTS", "real_src");
+        let (lines, created) = db_clone(&cfg, "wt_db");
+        assert!(!created, "{lines:?}");
+        assert!(
+            root.join("createdb.ran").exists(),
+            "the fallback did try to create it"
+        );
+        assert!(root.join("drop.ran").exists(), "an incomplete clone must be dropped");
+        assert!(lines.iter().any(|l| l.contains("dropped")), "{lines:?}");
+
+        std::env::remove_var("DCW_TEST_EXISTS");
+        std::env::remove_var("DCW_TEST_CREATEDB_MARKER");
+        std::env::remove_var("DCW_TEST_DROP_MARKER");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

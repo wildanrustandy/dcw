@@ -1,6 +1,6 @@
 [package]
 name = "dcw"
-version = "0.2.18"
+version = "0.2.20"
 edition = "2021"
 description = "dcw — worktree + port + Django server + Celery lifecycle"
 license = "MIT"

@@ -28,6 +28,7 @@ dcw init --yes --repo ~/work/hmx --venv ~/work/venv --port-base 5300 --port-max 
 ```
 dcw new <branch...>     buat worktree (clone DB + file privat + namespace Redis), jalankan, lalu cd ke folder hmx-nya
 dcw start [worktree]    jalankan server+worker untuk worktree ATAU repo utama yang SUDAH ADA
+                        (`dcw start .` dari dalam worktree = worktree itu sendiri)
                         (worktree buatan luar dcw di-provision otomatis saat pertama di-start)
 dcw stop [worktree]     stop server+worker (worktree & DB tetap); `dcw stop all` hentikan semua
 dcw restart [worktree]  stop lalu start server+worker (worktree & DB tetap)
@@ -119,14 +120,24 @@ di-`git switch` ke branch lain kapan saja. Nama branch tetap diterima sebagai al
 diresolusi ke worktree yang memilikinya, tetapi output selalu menyebut nama worktree.
 
 **Repo utama juga bisa di-start.** Selain worktree, `dcw start` menerima repo utama
-(yang di `dcw list` tampil sebagai `(repo)`) dengan empat cara: nama base branch
-(mis. `dcw start Inventory`), label `(repo)`, path repo (`dcw start .` dari dalam repo,
-atau path absolut). Server-nya selalu jalan di `$REPO` pada `PORT_BASE`, log ke
-`logs/main.log`. `dcw stop`/`restart` menerima keempat bentuk itu juga, dan menu
-`dcw start`/`stop` ikut menampilkan baris `(repo)` mengikuti aturan status yang sama
-(`start` saat captain-nya mati, `stop` saat hidup; `dcw abort` tetap menolak repo utama).
-Bila checkout utama sedang memegang branch lain, dcw memberi peringatan bahwa yang
-dilayani adalah branch itu.
+(yang di `dcw list` tampil sebagai `(repo)`) dengan tiga cara: nama base branch
+(mis. `dcw start Inventory`), label `(repo)`, path repo (path absolut). Server-nya
+selalu jalan di `$REPO` pada `PORT_BASE`, log ke `logs/main.log`. `dcw stop`/`restart`
+menerima ketiga bentuk itu juga, dan menu `dcw start`/`stop` ikut menampilkan baris
+`(repo)` mengikuti aturan status yang sama (`start` saat captain-nya mati, `stop` saat
+hidup; `dcw abort` tetap menolak repo utama). Bila checkout utama sedang memegang branch
+lain, dcw memberi peringatan bahwa yang dilayani adalah branch itu.
+
+**`dcw start .` mengikuti direktori tempat ia dijalankan.** Argumen path — `.`, `./x`,
+`../x`, atau path absolut — diresolusi lewat `git rev-parse --show-toplevel` ke root
+worktree yang memuatnya, jadi dari dalam worktree mana pun (termasuk buatan ADE/IDE atau
+yang detached) perintah itu men-start **worktree tersebut**, dan dari dalam repo utama
+tetap men-start repo utama seperti sebelumnya. Path di subdirektori (mis. `hmx/`) juga
+bekerja. Path yang menunjuk repo lain (bukan worktree `$REPO`) ditolak, bukan ditebak.
+Karena resolusi ini dipakai bersama, `dcw stop .` / `dcw restart .` / `dcw logs .` di dalam
+worktree ikut menunjuk worktree itu, dengan port, log, dan worker yang sama seperti bila
+disebut namanya. Argumen nama/branch (mis. `feat/x`) tetap diperlakukan sebagai nama,
+bukan path.
 
 `dcw jump` dan `dcw new` butuh fungsi shell `dcw()` yang ditulis oleh `dcw init --bin`
 (buka terminal baru setelahnya) — keduanya melakukan `cd` ke shell pemanggil: `jump`

@@ -6,6 +6,34 @@ catatan rilis di GitHub dan ditampilkan oleh `dcw update` setelah binary diganti
 
 Rilis pertama yang tersedia untuk umum adalah **0.1.0**; tidak ada tag 0.2.1 dan 0.2.3.
 
+## 0.2.20 — 2026-12-12
+
+### Fixed
+
+- Clone DB per-worktree tidak lagi gagal diam-diam. Tiga cacat diperbaiki sekaligus:
+  (1) DB sumber dicek lebih dulu — bila `hmx/.env`/`db.json` menunjuk database yang tidak
+  ada, dcw melaporkan penyebab aslinya dan **tidak** membuat DB tujuan, alih-alih
+  menebak "source DB in use?"; (2) fallback dump/restore kini memeriksa status `pg_dump`,
+  bukan hanya `psql` — sebelumnya `pg_dump` yang gagal menghasilkan stdout kosong dan
+  `psql` keluar dengan status 0, sehingga DB kosong dilaporkan sebagai clone sukses; bila
+  dump atau restore gagal, DB tujuan di-drop supaya salinan tidak lengkap tidak menyamar
+  jadi DB yang bisa dipakai; (3) `dcw start` tidak lagi melewati clone hanya karena
+  `.env` sudah menunjuk DB sendiri — keberadaan DB-nya ikut dicek, jadi percobaan
+  pertama yang gagal tidak terkunci selamanya, dan server tidak dinyalakan ke DB yang
+  tidak ada (exit 1 dengan pesan penyebabnya).
+
+## 0.2.19 — 2026-12-11
+
+### Added
+
+- `dcw start .` kini mengikuti direktori tempat ia dijalankan: bila cwd berada di dalam
+  sebuah worktree — termasuk worktree buatan ADE/IDE atau `git worktree add` manual —
+  perintah itu men-start **worktree tersebut**, bukan repo utama. Deteksinya lewat
+  `git rev-parse --show-toplevel` pada path argumen, sehingga berlaku juga untuk path
+  absolut, `../x`, dan subdirektori seperti `hmx/`. Dari repo utama perilakunya tidak
+  berubah. Karena `find_target` dipakai bersama, `dcw stop .`, `dcw restart .`, dan
+  `dcw logs .` ikut menunjuk worktree yang sama; path yang menunjuk repo lain ditolak.
+
 ## 0.2.18 — 2026-12-11
 
 ### Added
