@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::progress::TaskHandle;
 use crate::registry::{self, Lock, Registry};
 use crate::{celery, db, git, process};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Look up the port recorded for a branch (empty if none).
 pub fn port_of(cfg: &Config, branch: &str) -> Option<u16> {
@@ -39,22 +39,29 @@ fn base_target(cfg: &Config) -> Target {
     }
 }
 
-/// True when `arg` names $REPO itself by path (`.`, or a path that resolves to the
-/// repo root). Lets `dcw start .` / `dcw start /path/to/repo` address the main
-/// checkout (repo utama, bukan worktree) without knowing the base branch name.
-fn is_repo_path(cfg: &Config, arg: &str) -> bool {
-    if arg == "." {
-        if let Ok(cwd) = std::env::current_dir() {
-            return cwd == cfg.repo || same_dir(&cwd, &cfg.repo);
-        }
-        return false;
+/// The git worktree root containing `dir`, as git reports it. `--show-toplevel`
+/// answers for the main checkout and for every linked worktree alike — an ADE's,
+/// a detached HEAD, and a cwd several levels inside a subdirectory (`hmx/`) — which
+/// neither a `.git`-file check nor a path comparison with $REPO/$WT_DIR can.
+fn git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let (ok, out, _) = git::git_output(dir, &["rev-parse", "--show-toplevel"]);
+    let root = out.trim();
+    (ok && !root.is_empty()).then(|| PathBuf::from(root))
+}
+
+/// The directory a path-shaped argument names (the cwd for `.`), or None when the
+/// argument is a worktree/branch name. `./x`, `../x` and absolute paths are paths;
+/// `feat/x` is a name, because a branch may contain slashes.
+fn path_arg_dir(arg: &str) -> Option<PathBuf> {
+    match Path::new(arg).components().next()? {
+        Component::RootDir | Component::CurDir | Component::ParentDir => {}
+        _ => return None,
     }
-    let p = Path::new(arg);
-    let path_shaped = p.is_absolute() || arg.contains('/') || arg == "..";
-    if path_shaped {
-        return p == cfg.repo || same_dir(p, &cfg.repo);
-    }
-    false
+    Some(if arg == "." {
+        std::env::current_dir().ok()?
+    } else {
+        PathBuf::from(arg)
+    })
 }
 
 /// True when `arg` is a filesystem path rather than a worktree/branch name. Such an
@@ -63,20 +70,33 @@ fn is_repo_path(cfg: &Config, arg: &str) -> bool {
 /// whenever `.worktrees/` does — so `dcw start .` or `dcw start ""` run from OUTSIDE
 /// the repo would otherwise invent a bogus target and reserve a port.
 fn is_path_arg(arg: &str) -> bool {
-    Path::new(arg).is_absolute() || arg == "." || arg == ".." || arg.is_empty()
+    path_arg_dir(arg).is_some() || arg.is_empty()
 }
 
 /// Locate a target by its worktree directory name, by the branch checked out in it,
 /// or (for the main checkout, which is not a worktree under .worktrees/) by the base
 /// branch name, the "(repo)" label shown by `dcw list`, or a path resolving to $REPO.
 ///
+/// A path argument resolves through git to the worktree CONTAINING it, so `dcw start .`
+/// from inside any worktree — a dcw one, an ADE's, a detached one — starts that
+/// worktree, while the same command from the main checkout still means $REPO. The
+/// worktree's name is then derived from its directory, so a path into a worktree and
+/// its name address the same port, log, and worker.
+///
 /// The returned name is dcw's stable identity: it keeps the port, the log file, and
 /// the celery pidfile when the user `git switch`es the worktree to a different branch.
 /// The main checkout canonicalizes to cfg.base so its port/log/registry stay
 /// consistent regardless of how it was named.
 pub fn find_target(cfg: &Config, arg: &str) -> Option<Target> {
-    if arg == cfg.base || arg == "(repo)" || is_repo_path(cfg, arg) {
+    if arg == cfg.base || arg == "(repo)" {
         return Some(base_target(cfg));
+    }
+    // A path argument (`dcw start .`, `dcw start ../sibling`) resolves through git to
+    // the worktree that contains it, so any worktree can be started from inside
+    // itself. An explicit name or branch is checked only when the argument is not a
+    // path, so `dcw start .` inside a worktree can never be read as a name.
+    if let Some(dir) = path_arg_dir(arg) {
+        return find_target_in(cfg, &dir);
     }
     for wt in git::list_worktrees(&cfg.repo) {
         let name = worktree_name(cfg, &wt);
@@ -120,6 +140,35 @@ pub fn find_target(cfg: &Config, arg: &str) -> Option<Target> {
         }
     }
     None
+}
+
+/// Resolve a path argument to the worktree of THIS repo that contains it. Uses git's
+/// `--show-toplevel` (not the cwd, and not a join against $REPO) so a directory deep
+/// inside a worktree, a detached ADE tree, and the main checkout all resolve alike.
+/// A path in an unrelated repository is refused: `start` provisions a DB and a
+/// namespaced .env on the assumption of an hmx tree of $REPO, so guessing there
+/// would set up a server for a stranger's checkout.
+fn find_target_in(cfg: &Config, dir: &Path) -> Option<Target> {
+    let root = git_toplevel(dir)?;
+    if root == cfg.repo || same_dir(&root, &cfg.repo) {
+        return Some(base_target(cfg));
+    }
+    let ours = git::is_managed_worktree(&root, &cfg.wt_dir)
+        || git::list_worktrees(&cfg.repo).iter().any(|w| same_dir(&w.dir, &root));
+    if !ours {
+        return None;
+    }
+    let branch = git::current_branch(&root);
+    let wt = git::Worktree {
+        dir: root.clone(),
+        branch: branch.clone(),
+        ..Default::default()
+    };
+    Some(Target {
+        name: worktree_name(cfg, &wt),
+        dir: root,
+        branch,
+    })
 }
 
 /// Port recorded for a target: by its worktree name first (the key dcw allocated the
@@ -713,12 +762,25 @@ pub fn start(cfg: &Config, name: Option<String>) -> i32 {
     // namespace — even when the ADE copied a .env in, it still points at the base
     // DB. Provision it here so `start` is the only entry point those trees need;
     // dcw-created trees are already configured and skip everything.
-    if !worktree_configured(&target.dir, &cfg.db_name(&target.name)) {
+    //
+    // The DB is checked separately from the .env: a previous run whose clone failed
+    // leaves .env pointing at a DB that does not exist, and gating on .env alone
+    // would skip the clone forever and start a server against a missing database.
+    let configured = worktree_configured(&target.dir, &cfg.db_name(&target.name));
+    if !configured {
         link_ade_worktree(cfg, &target);
         configure_worktree(cfg, &target.name);
-        let (db_lines, _) = db::db_clone(cfg, &target.name);
+    }
+    if !configured || !db::db_ready(cfg, &target.name) {
+        let (db_lines, db_ok) = db::db_clone(cfg, &target.name);
         for line in db_lines {
             println!("{line}");
+        }
+        // Starting a server whose .env points at a DB that was never created would
+        // fail later with a confusing Django error; stop here with the real cause.
+        if !db_ok && !db::db_ready(cfg, &target.name) {
+            eprintln!("error: no database for '{}' — not starting its server", target.name);
+            return 1;
         }
     }
 
@@ -1314,6 +1376,84 @@ mod tests {
         assert_eq!(t.branch.as_deref(), Some("sc-frozen-helium-2ab4"));
         // The identity db name stays short, far from the 63-char limit.
         assert_eq!(cfg.db_name(&t.name), "sc_frozen_helium_2ab4");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_arg_dir_separates_paths_from_names() {
+        // Branches may contain slashes, so `feat/x` must stay a name.
+        assert_eq!(path_arg_dir("feat/x"), None);
+        assert_eq!(path_arg_dir("PRD_X_1"), None);
+        assert_eq!(path_arg_dir("./x"), Some(PathBuf::from("./x")));
+        assert_eq!(path_arg_dir("../x"), Some(PathBuf::from("../x")));
+        assert_eq!(path_arg_dir("/tmp"), Some(PathBuf::from("/tmp")));
+        assert_eq!(path_arg_dir(".."), Some(PathBuf::from("..")));
+        assert!(is_path_arg("."));
+        assert!(is_path_arg(""));
+        assert!(!is_path_arg("feat/x"));
+    }
+
+    #[test]
+    fn path_into_a_worktree_resolves_to_that_worktree() {
+        let root = std::env::temp_dir().join(format!("dcw-test-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = test_cfg(&root);
+        let wt_path = root.join("elsewhere").join("sc-frozen-helium-2ab4");
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::create_dir_all(&cfg.repo).unwrap();
+        run_git(&cfg.repo, &["init", "-q", "-b", "main"]);
+        run_git(&cfg.repo, &["commit", "--allow-empty", "-m", "x"]);
+        run_git(&cfg.repo, &["worktree", "add", wt_path.to_str().unwrap(), "-b", "sc-frozen-helium-2ab4"]);
+        std::fs::create_dir_all(&cfg.wt_dir).unwrap();
+        cfg.base = "main".into();
+        let sub = wt_path.join("hmx");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // A path at the root and one deep inside both land on the same worktree, under
+        // the shared identity its short name already uses.
+        for arg in [wt_path.to_str().unwrap(), sub.to_str().unwrap()] {
+            let t = find_target(&cfg, arg).expect("path inside the worktree resolves");
+            assert_eq!(t.name, "sc-frozen-helium-2ab4");
+            assert_eq!(t.dir, wt_path.canonicalize().unwrap());
+        }
+        // A path into the main checkout still means $REPO (unchanged behaviour).
+        let t = find_target(&cfg, cfg.repo.to_str().unwrap()).expect("repo path resolves");
+        assert_eq!(t.name, "main");
+        assert_eq!(t.dir, cfg.repo);
+        // A directory outside any git repo is refused, not guessed.
+        let stray = root.join("stray");
+        std::fs::create_dir_all(&stray).unwrap();
+        assert!(find_target(&cfg, stray.to_str().unwrap()).is_none());
+        // So is a path in an UNRELATED repo — its tree is not an hmx tree of ours.
+        let foreign = root.join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        run_git(&foreign, &["init", "-q", "-b", "main"]);
+        assert!(find_target(&cfg, foreign.to_str().unwrap()).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dot_resolves_through_the_worktree_containing_it() {
+        let root = std::env::temp_dir().join(format!("dcw-test-dot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg = test_cfg(&root);
+        let wt_path = root.join("wt").join("feat-dot");
+        std::fs::create_dir_all(&wt_path).unwrap();
+        std::fs::create_dir_all(&cfg.repo).unwrap();
+        run_git(&cfg.repo, &["init", "-q", "-b", "main"]);
+        run_git(&cfg.repo, &["commit", "--allow-empty", "-m", "x"]);
+        run_git(&cfg.repo, &["worktree", "add", wt_path.to_str().unwrap(), "-b", "feat-dot"]);
+
+        // `.` becomes the cwd, and the cwd's git toplevel is what selects the target.
+        // Asserted without set_current_dir: cwd is process-global and these tests run
+        // in parallel threads.
+        assert_eq!(path_arg_dir("."), std::env::current_dir().ok());
+        let t = find_target_in(&cfg, &wt_path).expect("the worktree containing the cwd resolves");
+        assert_eq!(t.name, "feat-dot");
+        assert_eq!(t.dir, wt_path.canonicalize().unwrap());
+        assert_ne!(t.dir, cfg.repo);
 
         let _ = std::fs::remove_dir_all(&root);
     }
