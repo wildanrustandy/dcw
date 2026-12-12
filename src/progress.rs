@@ -139,6 +139,13 @@ impl TaskHandle {
             .unwrap_or_default()
     }
 
+    /// True when a block is drawing, i.e. rows are visible and `emit` holds its lines for
+    /// `stop()`. Callers use it to drop a detail the row already shows: that detail is
+    /// redundant under the block but is the only output a piped run gets.
+    pub fn is_tty(&self) -> bool {
+        self.shared.tty
+    }
+
     /// Say what this row is doing right now, replacing whatever it said before.
     /// Drops any bar: once the phase moves on (a percentage only ever describes the
     /// checkout), a frozen bar would hide the note. Without a draw block (stderr is not

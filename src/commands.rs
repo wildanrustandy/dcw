@@ -722,6 +722,13 @@ fn link_ade_worktree(cfg: &Config, t: &Target) {
     }
 }
 
+/// True when a `db_clone` line repeats what the progress row already shows, so a live
+/// block can drop it. A piped run has no row, so NOTHING is redundant there: its output
+/// must stay byte-identical to what `dcw start` printed before the block existed.
+fn db_line_redundant(line: &str, blocked: bool) -> bool {
+    blocked && line.contains("cloning ")
+}
+
 /// Start server + worker for an EXISTING worktree (or the base branch, which runs
 /// in $REPO itself). Never creates a worktree — that is `dcw new`'s job.
 ///
@@ -777,19 +784,34 @@ pub fn start(cfg: &Config, name: Option<String>) -> i32 {
         let progress = crate::progress::Progress::start();
         let row = progress.task(&target.name, "cloning database");
         let (db_lines, db_ok) = db::db_clone(cfg, &target.name);
-        // The row already says "cloning database"; only the rest adds anything.
-        for line in db_lines.iter().filter(|l| !l.contains("cloning ")) {
-            row.emit(line.trim_start());
+        // Under the block the row already says "cloning database", so the matching line
+        // adds nothing and is dropped. A piped run has no block: it must print every
+        // line exactly as `dcw start` did before, indentation included.
+        let block = row.is_tty();
+        for line in &db_lines {
+            if db_line_redundant(line, block) {
+                continue;
+            }
+            if block {
+                row.emit(line.trim_start());
+            } else {
+                println!("{line}");
+            }
         }
         // Starting a server whose .env points at a DB that was never created would
         // fail later with a confusing Django error; stop here with the real cause.
         if !db_ok && !db::db_ready(cfg, &target.name) {
-            row.finish("failed");
+            if block {
+                row.finish("failed");
+            }
             progress.stop();
             eprintln!("error: no database for '{}' — not starting its server", target.name);
             return 1;
         }
-        row.finish("database ready");
+        // The "✓ … database ready" line is the block's; a piped run never had it.
+        if block {
+            row.finish("database ready");
+        }
         progress.stop();
     }
 
@@ -1390,8 +1412,21 @@ mod tests {
     }
 
     #[test]
-    fn path_arg_dir_separates_paths_from_names() {
-        // Branches may contain slashes, so `feat/x` must stay a name.
+    fn piped_db_lines_stay_identical_to_pre_block_output() {
+        let cloning = "  db:      cloning maindb -> parity_new";
+        let other = "  db:      source DB 'x' does not exist on 127.0.0.1:5432";
+        // No block (piped): nothing is redundant, so the clone line — the only line a
+        // piped run gets for a routine clone — is printed as it always was.
+        assert!(!db_line_redundant(cloning, false));
+        assert!(!db_line_redundant(other, false));
+        // Block live (tty): the row says "cloning database" already, so the duplicate
+        // goes, but a line the row cannot show (a warning, a failure) still surfaces.
+        assert!(db_line_redundant(cloning, true));
+        assert!(!db_line_redundant(other, true));
+    }
+
+    #[test]
+    fn path_arg_dir_separates_paths_from_names() {        // Branches may contain slashes, so `feat/x` must stay a name.
         assert_eq!(path_arg_dir("feat/x"), None);
         assert_eq!(path_arg_dir("PRD_X_1"), None);
         assert_eq!(path_arg_dir("./x"), Some(PathBuf::from("./x")));

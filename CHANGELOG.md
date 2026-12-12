@@ -6,6 +6,18 @@ catatan rilis di GitHub dan ditampilkan oleh `dcw update` setelah binary diganti
 
 Rilis pertama yang tersedia untuk umum adalah **0.1.0**; tidak ada tag 0.2.1 dan 0.2.3.
 
+## 0.2.22 — 2026-12-12
+
+### Fixed
+
+- Output `dcw start` yang dipipe (bukan terminal) kembali seperti semula. Progress block
+  di 0.2.21 membuang baris `db: cloning <sumber> -> <tujuan>` dan indentasinya, padahal
+  baris itu satu-satunya keterangan clone yang diterima jalur non-tty — akibatnya
+  `dcw start .` yang di-redirect tidak lagi menyebut DB yang disalin. Penyaringan baris
+  kini hanya berlaku saat blok hidup (tty); jalur piped mencetak seluruh baris apa adanya
+  dan byte-identik dengan keluaran 0.2.20. Baris `✓ … database ready` juga hanya milik
+  blok, tidak lagi muncul di output piped.
+
 ## 0.2.21 — 2026-12-12
 
 ### Fixed
